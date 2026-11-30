@@ -617,6 +617,100 @@ resource "aws_iam_role_policy" "task_bedrock_permissions" {
   policy = data.aws_iam_policy_document.task_bedrock_permissions.json
 }
 
+# --- Bill text bucket (cd-platform#130/#131) ---------------------------
+#
+# cd-etl's bills_common.sync_bill() stores each bill's latest text
+# version here (Congress.gov's "Formatted XML", keyed
+# bills/<bill_key>/<version>.xml), and cd-platform#131's
+# bill_text_embed_etl DAG reads it back to chunk and embed. Nothing
+# outside this stack reads it: cd-server links to congress.gov for a
+# bill's full text and serves search excerpts from Postgres
+# (bill_text_chunks), so it has no access here. Measured in
+# cd-platform#202:
+# ~42 MB for 402 bills, so storage is cents a month.
+
+resource "aws_s3_bucket" "bill_text" {
+  bucket = "cd-platform-bill-text-${data.aws_caller_identity.current.account_id}"
+
+  tags = {
+    Project = "cd-platform"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "bill_text" {
+  bucket = aws_s3_bucket.bill_text.id
+
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = true
+  restrict_public_buckets = true
+}
+
+# SSE-S3 (AES256), not a customer-managed KMS key like this repo's other
+# encrypted resources. That pattern exists to require a second, specific
+# grant (kms:Decrypt) before someone can read sensitive data. Bill text
+# is public-domain government publishing, already served by congress.gov
+# and govinfo.gov, so a CMK would add ~$1/mo and a kms grant on the
+# task role while protecting nothing. Same reasoning as ../cd-api's
+# openapi_spec bucket. The bucket stays private all the same: public
+# access is blocked above, so only this stack's task role can read it.
+# trivy:ignore:AWS-0132 SSE-S3 is deliberate for public-domain bill text -- see comment above
+resource "aws_s3_bucket_server_side_encryption_configuration" "bill_text" {
+  bucket = aws_s3_bucket.bill_text.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# Rejects any request not made over TLS. cd-etl uses boto3, which always
+# does, so this only closes off a misconfigured client.
+data "aws_iam_policy_document" "bill_text_tls_only" {
+  statement {
+    sid       = "DenyInsecureTransport"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.bill_text.arn, "${aws_s3_bucket.bill_text.arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "bill_text" {
+  bucket     = aws_s3_bucket.bill_text.id
+  policy     = data.aws_iam_policy_document.bill_text_tls_only.json
+  depends_on = [aws_s3_bucket_public_access_block.bill_text]
+}
+
+# Write for sync_bill (cd-platform#130), read for the embed DAG
+# (cd-platform#131). Scoped to the bills/ prefix. No s3:ListBucket:
+# neither caller lists, and both only read keys recorded in
+# bills.text_versions.
+data "aws_iam_policy_document" "task_bill_text_permissions" {
+  statement {
+    sid       = "ReadWriteBillText"
+    actions   = ["s3:PutObject", "s3:GetObject"]
+    resources = ["${aws_s3_bucket.bill_text.arn}/bills/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "task_bill_text_permissions" {
+  name   = "cd-platform-airflow-ecs-task-bill-text"
+  role   = aws_iam_role.task.id
+  policy = data.aws_iam_policy_document.task_bill_text_permissions.json
+}
+
 # --- Logs ----------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "airflow_ecs" {
@@ -690,9 +784,14 @@ resource "aws_ecs_task_definition" "scheduler" {
       # task subprocesses (the only place either is actually read) are
       # spawned by the scheduler process specifically, not by triggerer/
       # dag-processor/api-server.
+      # BILL_TEXT_BUCKET: read by bills_common.sync_bill() once
+      # cd-platform#130 ships. Scheduler only, for the same LocalExecutor
+      # reason as the two secrets below. Set ahead of that release, so
+      # nothing reads it yet.
       environment = [
         { name = "AIRFLOW__CORE__PARALLELISM", value = tostring(var.airflow_parallelism) },
         { name = "AIRFLOW__CORE__EXECUTION_API_SERVER_URL", value = local.execution_api_server_url },
+        { name = "BILL_TEXT_BUCKET", value = aws_s3_bucket.bill_text.bucket },
       ]
 
       secrets = [
