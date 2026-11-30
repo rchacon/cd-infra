@@ -37,3 +37,8 @@ output "airflow_deploy_role_arn" {
   description = "ARN of the GitHub OIDC deploy role -- what cd-platform's cd-etl-deploy.yml assumes (cd-platform#78/#80) to run the migrate task and force-redeploy the 4 services on every cd-etl-v* release."
   value       = aws_iam_role.airflow_deploy.arn
 }
+
+output "bill_text_bucket_name" {
+  description = "S3 bucket holding each bill's stored text (cd-platform#130), for inspecting it with the AWS CLI."
+  value       = aws_s3_bucket.bill_text.bucket
+}
