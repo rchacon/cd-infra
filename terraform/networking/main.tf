@@ -312,3 +312,28 @@ resource "aws_vpc_security_group_egress_rule" "cd_server_to_rds" {
   ip_protocol                  = "tcp"
   referenced_security_group_id = aws_security_group.rds.id
 }
+
+# --- S3 gateway endpoint (cd-platform#130) -----------------------------
+#
+# Free (no hourly or per-GB charge, unlike an interface endpoint or the
+# NAT gateway). cd-etl writes bill text to ../airflow-ecs's bill-text
+# bucket and reads it back to embed it, from a private subnet; without
+# this, every byte goes through the metered NAT. Adds a route for S3's
+# regional prefix list to each private route table: it only adds a more
+# specific route, never removes the NAT default route, so S3 in other
+# regions and everything else still leaves through the NAT. No security
+# group change: airflow_https already allows 443 to 0.0.0.0/0, which
+# covers S3's addresses. The default endpoint policy
+# (full access) is kept: access is controlled by each task role's IAM
+# policy and the bucket's own settings, not here.
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = module.vpc.private_route_table_ids
+
+  tags = {
+    Name    = "cd-platform-s3"
+    Project = "cd-platform"
+  }
+}
